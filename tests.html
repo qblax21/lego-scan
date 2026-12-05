@@ -366,6 +366,78 @@ async function main() {
     t.done();
   }
 
+  head('6. Double-scan block and scan confirmation');
+  {
+    const ean = d12 => d12 + ((10 - d12.split('').reduce((a, n, i) => a + n * (i % 2 ? 3 : 1), 0) % 10) % 10);
+    const A = ean('673419340595'), B = ean('673419340601');
+    const cache = { 'legoscan.lookupCache': { [A]: { setNumber: '75192', name: 'Falcon', year: 2017 }, [B]: { setNumber: '10300', name: 'DeLorean', year: 2022 } } };
+    const flashOn = t => t.el('flash').classList.contains('on');
+    let t = await app({ ls: { ...cache, 'legoscan.mode': 'recount' } });
+    const qty = () => t.ev("recount['75192'] ? recount['75192'].qty : 0");
+    t.w.eval(`onCode('${A}')`);
+    await until(() => qty() === 1);
+    check('accepted scan flashes green', flashOn(t));
+    await sleep(200);
+    t.w.eval(`onCode('${A}')`);
+    await sleep(150);
+    eq('recount: same barcode within 3 s is ignored', qty(), 1);
+    check('and shows the already-scanned hint, with no flash', !t.el('dupHint').hidden && /Already scanned/.test(t.el('dupHint').textContent) && !flashOn(t));
+    t.w.eval(`onCode('${B}')`);
+    await until(() => t.ev("recount['10300'] ? recount['10300'].qty : 0") === 1);
+    check('a different barcode right after is accepted', t.ev("recount['10300'].qty") === 1);
+    t.w.eval(`onCode('${A}')`);
+    await until(() => qty() === 2);
+    check('A again after B counts (the block is only for an immediate repeat)', qty() === 2);
+    t.w.eval(`onCode('${A}')`);
+    await sleep(100);
+    eq('repeat is blocked again', qty(), 2);
+    t.el('nextBox').click();
+    check('Next box hides the hint', t.el('dupHint').hidden);
+    t.w.eval(`onCode('${A}')`);
+    await until(() => qty() === 3);
+    eq('Next box lets the same barcode count again', qty(), 3);
+    t.w.eval(`lastAt = Date.now() - 3500; onCode('${A}')`);
+    await until(() => qty() === 4);
+    eq('after 3 s the same barcode counts again', qty(), 4);
+    await sleep(1400);
+    check('hint disappears by itself', t.el('dupHint').hidden);
+    t.done();
+
+    t = await app({ ls: cache });
+    t.w.eval(`onCode('${A}')`);
+    await until(() => t.ev('scans.length') === 1);
+    t.w.eval(`onCode('${A}')`);
+    await sleep(200);
+    eq('scan mode: repeat within 3 s adds nothing and asks nothing', [t.ev('scans.length'), t.el('dlg').hidden], [1, true]);
+    t.el('nextBox').click();
+    t.w.eval(`onCode('${A}')`);
+    await until(() => !t.el('dlg').hidden);
+    check('after Next box the repeat goes through the normal already-in-list question', /already in/.test(t.el('dlgText').textContent), t.el('dlgText').textContent);
+    t.el('dlgYes').click();
+    await until(() => t.ev('scans[0].qty') === 2);
+    eq('and Yes adds 1 to the row', t.ev('scans[0].qty'), 2);
+    t.done();
+
+    t = await app({ ls: { ...cache, 'legoscan.mode': 'recount' } });
+    check('sound is on by default', t.el('soundBtn').textContent === 'Sound on' && t.ev('soundOn') === true);
+    t.el('soundBtn').click();
+    eq('Sound button turns it off and remembers', [t.el('soundBtn').textContent, JSON.parse(t.w.localStorage.getItem('legoscan.sound'))], ['Sound off', false]);
+    t.w.eval('audioCtx = undefined');
+    t.w.eval(`onCode('${A}')`);
+    await until(() => t.ev("recount['75192'] ? recount['75192'].qty : 0") === 1);
+    check('sound off: no beep is made, but the green flash still shows', t.ev('audioCtx') === undefined && flashOn(t));
+    t.el('soundBtn').click();
+    t.el('nextBox').click(); await sleep(200);
+    t.w.eval('audioCtx = undefined');
+    t.w.eval(`onCode('${A}')`);
+    check('sound on: the beep is made', t.ev('audioCtx') !== undefined);
+    t.done();
+
+    t = await app({ ls: { 'legoscan.sound': false } });
+    eq('sound-off setting is remembered across launches', t.el('soundBtn').textContent, 'Sound off');
+    t.done();
+  }
+
   // @@MORE@@
 
   localStorage.clear();

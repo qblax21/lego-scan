@@ -6,7 +6,7 @@ const $ = id => document.getElementById(id);
 const LS = { scans: 'legoscan.scans', dest: 'legoscan.dest', cache: 'legoscan.lookupCache',
   cfg: 'legoscan.cfg', removals: 'legoscan.removals', cond: 'legoscan.cond', kept: 'legoscan.kept',
   binds: 'legoscan.pendingBinds', bs: 'legoscan.bsUsed', mode: 'legoscan.mode', recount: 'legoscan.recount',
-  rreset: 'legoscan.recountReset', syncErr: 'legoscan.syncErr', retry: 'legoscan.setRetry', zoom: 'legoscan.zoom' };
+  rreset: 'legoscan.recountReset', syncErr: 'legoscan.syncErr', retry: 'legoscan.setRetry', zoom: 'legoscan.zoom', sound: 'legoscan.sound' };
 const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
 const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
 
@@ -339,8 +339,9 @@ function askSetNumber(text) {
 
 // ---------- feedback ----------
 let audioCtx;
+let soundOn = load(LS.sound, true); // the setting turns off the beep only; vibration (Android) and the green flash stay
 function beep() {
-  try {
+  if (soundOn) try {
     audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
     const o = audioCtx.createOscillator(), g = audioCtx.createGain();
     o.frequency.value = 1200; g.gain.value = 0.15;
@@ -350,6 +351,9 @@ function beep() {
   const f = $('flash'); f.classList.add('on'); setTimeout(() => f.classList.remove('on'), 120);
 }
 const say = t => { $('msg').textContent = t; };
+function renderSound() { $('soundBtn').textContent = soundOn ? 'Sound on' : 'Sound off'; }
+$('soundBtn').onclick = () => { soundOn = !soundOn; save(LS.sound, soundOn); renderSound(); if (soundOn) beep(); };
+renderSound();
 
 // ---------- adding scans ----------
 // A scanned/typed barcode: cache or Brickset first; on a miss, ask for the set number right away.
@@ -462,11 +466,24 @@ const HARD_EVERY = 4;   // run the slow TRY_HARDER pass only on every Nth frame 
 const LOOP_MS = 90;     // minimum time between frames; the next frame is scheduled only after the last decode ends
 const stats = { ms: [], frames: [], scans: [], hardTries: 0, hardHits: 0 };
 
+const DUP_MS = 3000;
+let dupTimer = 0;
+function dupHint() {
+  const h = $('dupHint'); h.hidden = false;
+  clearTimeout(dupTimer); dupTimer = setTimeout(() => { h.hidden = true; }, 1200);
+}
+$('nextBox').onclick = () => { // the next read counts again, even if it is the same barcode
+  lastCode = ''; lastAt = 0; clearTimeout(dupTimer); $('dupHint').hidden = true;
+  if (ST.on) { stNext(); renderTst(); }
+  say(mode === 'recount' ? 'Ready: scan the next box' : 'Point at the next box');
+};
 function onCode(raw) {
   const now = Date.now();
   if (ST.on) { stRead(raw, now); return; } // scan test: log the read only; nothing is added, looked up or synced
-  if (raw === lastCode && now - lastAt < 2500) { lastAt = now; return; } // duplicate read
   if (!validBarcode(raw)) return;
+  // Same barcode again within 3 s is ignored (also in Recount). Every read of it, ignored or not, restarts the 3 s,
+  // so a box held in view stays blocked; "Next box" lifts the block at once.
+  if (raw === lastCode && now - lastAt < DUP_MS) { lastAt = now; dupHint(); return; }
   lastCode = raw; lastAt = now;
   stats.scans.push(now);
   beep();
