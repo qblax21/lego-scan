@@ -19,7 +19,7 @@
  *   version {}                   -> { ok, version }  (SCRIPT_VERSION; the app compares it with the version it expects)
  */
 // Bump this whenever the app/script API or behaviour changes, and bump EXPECTED_SCRIPT in app.js to match.
-const SCRIPT_VERSION = 3; // 2: exact set-number variants (75192-2 is looked up and returned as 75192-2, never as -1); 3: Check inventory data menu
+const SCRIPT_VERSION = 4; // 2: exact set-number variants (75192-2 is looked up and returned as 75192-2, never as -1); 3: Check inventory data menu; 4: recount compare keeps variants
 const STAGING = 'Scan Staging';
 const CACHE = 'Lookup Cache';
 const COLS = ['Timestamp', 'Destination', 'Set #', 'Set Name', 'Theme', 'Year', 'Qty', 'Condition', 'Barcode', 'Status', 'Scan ID',
@@ -279,7 +279,8 @@ function compareRecount() {
   const rc = ss.getSheetByName(RECOUNT);
   if (!rc || rc.getLastRow() < 2) { ui.alert('The "' + RECOUNT + '" tab is empty. Do a recount in the app first.'); return; }
 
-  const norm = v => String(v).trim().replace(/-\d+$/, ''); // "75192-1" and "75192" are the same set
+  // Same rule as the inventory data check: "75192" and "75192-1" are one set, "75192-2" is a different variant (kept as 75192-2).
+  const norm = v => setKey(v) || String(v).trim();
   const num = v => Number(String(v).replace(/[^\d.-]/g, '')) || 0;
   const names = {}, counted = {}, personal = {}, sale = {};
 

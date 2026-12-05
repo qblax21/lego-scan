@@ -59,7 +59,7 @@ function gas(brickset = () => [], sheetsApp = {}) {
     return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ status: 'success', sets: brickset(params) }) };
   } };
   const names = [];
-  const body = codeGs + '\n;return {' + ['SCRIPT_VERSION', 'bindSet', 'recFromSet', 'doPost', 'analyzeInventory', 'checkInventoryData', 'out']
+  const body = codeGs + '\n;return {' + ['SCRIPT_VERSION', 'bindSet', 'recFromSet', 'doPost', 'analyzeInventory', 'checkInventoryData', 'compareRecount', 'out']
     .map(n => `${n}: typeof ${n} === 'undefined' ? undefined : ${n}`).join(',') + '};';
   return new Function(...names, 'SpreadsheetApp', 'Session', 'ContentService', 'PropertiesService', 'LockService', 'Utilities', 'UrlFetchApp', body)(
     ...names.map(n => stubs[n]), sheetsApp, { getScriptTimeZone: () => 'UTC' }, { MimeType: { JSON: 1 }, createTextOutput: s => ({ s, setMimeType() { return this; } }) },
@@ -436,6 +436,32 @@ async function main() {
     t = await app({ ls: { 'legoscan.sound': false } });
     eq('sound-off setting is remembered across launches', t.el('soundBtn').textContent, 'Sound off');
     t.done();
+  }
+
+  head('7. Recount compare keeps variants');
+  {
+    const written = [], alerts = [];
+    const input = data => ({ getLastRow: () => data.length, getLastColumn: () => data[0].length,
+      getRange: (r, c, nr = 1, nc = 1) => { const v = () => data.slice(r - 1, r - 1 + nr).map(row => row.slice(c - 1, c - 1 + nc));
+        return { getValues: v, getDisplayValues: () => v().map(x => x.map(String)) }; } });
+    const sheets = {
+      'Recount': input([['Set #', 'Set Name', 'Counted', 'Updated'], ['75192', 'Falcon', '2', ''], ['75192-1', 'Falcon', '1', ''], ['75192-2', 'Falcon v2', '1', ''], ['10300', 'DeLorean', '1', '']]),
+      'Personal Inventory': input([['Item', 'Set #', 'Qty'], ['Falcon', '75192', '2'], ['Falcon v2', '75192-2', '1'], ['Old', '99999', '1']]),
+      'Sale Inventory': input([['Set #', 'Set Name', 'Qty'], ['75192-1', 'Falcon', '1']]),
+    };
+    const outSheet = new Proxy({}, { get: (t, k) => (...a) => { if (k === 'setValues') written.push(a[0]); return outSheet; } });
+    // getRange must hand back something whose setValues records the rows
+    const outProxy = new Proxy({}, { get: (t, k) => k === 'getRange' ? (() => new Proxy({}, { get: (t2, k2) => (...a) => { if (k2 === 'setValues') written.push(a[0]); return outProxy; } })) : () => outProxy });
+    const ss = { getSheetByName: n => sheets[n] || null, insertSheet: () => outProxy };
+    const g = gas(undefined, { getUi: () => ({ alert: m => alerts.push(String(m)), ButtonSet: { OK: 1 } }), getActiveSpreadsheet: () => ss });
+    g.compareRecount();
+    const rows = written.find(w => w.length && w[0].length === 7 && w[0][0] !== 'Set #') || [];
+    const by = k => rows.find(r => r[0] === k);
+    eq('plain 75192 and 75192-1 count as one set (counted, personal, sale, difference)', by('75192') && by('75192').slice(2, 6), [3, 2, 1, 0]);
+    eq('75192-2 stays its own set', by('75192-2') && by('75192-2').slice(1, 6), ['Falcon v2', 1, 1, 0, 0]);
+    check('no row was merged into -1 and no stray -1 row exists', !by('75192-1') && rows.length === 4, rows.map(r => r[0]));
+    eq('uncounted inventory still shows as Not counted', by('99999') && by('99999')[6], 'Not counted');
+    eq('counted but not in inventory shows as Extra', by('10300') && by('10300')[6], 'Extra 1');
   }
 
   // @@MORE@@
