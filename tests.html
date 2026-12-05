@@ -51,20 +51,27 @@ async function app({ ls = {}, handler } = {}) {
 // ---- run Code.gs functions with stubbed Google services ----
 let codeGs = '';
 // brickset(params) -> array of Brickset sets; every getSets call goes through it (queries are recorded in gas.queries).
-function gas(brickset = () => [], sheetsApp = {}) {
-  gas.queries = [];
+// opts.page(url) -> HTML for a brickset.com/sets/... page fetch (gas.pages records the URLs); opts.store = script properties (stateful).
+function gas(brickset = () => [], sheetsApp = {}, opts = {}) {
+  gas.queries = []; gas.pages = [];
+  const store = opts.store || {};
   const fetchStub = { fetch: (url, o) => {
+    if (/brickset\.com\/sets\//.test(url)) {
+      gas.pages.push(url);
+      const html = opts.page ? opts.page(url) : '';
+      return { getResponseCode: () => html === null ? 404 : 200, getContentText: () => html || '' };
+    }
     const params = JSON.parse(decodeURIComponent(/params=([^&]*)/.exec(o.payload)[1]));
     gas.queries.push(params);
     return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ status: 'success', sets: brickset(params) }) };
   } };
   const names = [];
-  const body = codeGs + '\n;return {' + ['SCRIPT_VERSION', 'bindSet', 'recFromSet', 'doPost', 'analyzeInventory', 'checkInventoryData', 'compareRecount', 'out']
+  const body = codeGs + '\n;return {' + ['SCRIPT_VERSION', 'bindSet', 'recFromSet', 'doPost', 'analyzeInventory', 'checkInventoryData', 'compareRecount', 'refreshStaleValues', 'findStaleRows', 'out']
     .map(n => `${n}: typeof ${n} === 'undefined' ? undefined : ${n}`).join(',') + '};';
   return new Function(...names, 'SpreadsheetApp', 'Session', 'ContentService', 'PropertiesService', 'LockService', 'Utilities', 'UrlFetchApp', body)(
     ...names.map(n => stubs[n]), sheetsApp, { getScriptTimeZone: () => 'UTC' }, { MimeType: { JSON: 1 }, createTextOutput: s => ({ s, setMimeType() { return this; } }) },
-    { getScriptProperties: () => ({ getProperty: k => ({ SECRET: 's', BRICKSET_KEY: 'k' })[k] || null, setProperties() {} }) },
-    { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) }, { formatDate: () => '2026-01-01' }, fetchStub);
+    { getScriptProperties: () => ({ getProperty: k => ({ SECRET: 's', BRICKSET_KEY: 'k', ...store })[k] ?? null, setProperties: o => Object.assign(store, o) }) },
+    { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) }, { formatDate: () => '2026-01-01', sleep() {} }, fetchStub);
 }
 
 // ================= tests are appended below =================
@@ -462,6 +469,106 @@ async function main() {
     check('no row was merged into -1 and no stray -1 row exists', !by('75192-1') && rows.length === 4, rows.map(r => r[0]));
     eq('uncounted inventory still shows as Not counted', by('99999') && by('99999')[6], 'Not counted');
     eq('counted but not in inventory shows as Extra', by('10300') && by('10300')[6], 'Extra 1');
+  }
+
+  head('8. Refresh stale values');
+  {
+    const DAY = 86400000, ago = d => new Date(Date.now() - d * DAY);
+    const letter = n => String.fromCharCode(64 + n);
+    const grid = rows => { const g = { rows, getLastRow: () => g.rows.length, getLastColumn: () => g.rows[0].length, getMaxColumns: () => 30,
+      getRange: (r, c, nr = 1, nc = 1) => { const cells = () => g.rows.slice(r - 1, r - 1 + nr).map(row => row.slice(c - 1, c - 1 + nc));
+        const rng = { getValues: cells, getDisplayValues: () => cells().map(x => x.map(v => v instanceof Date ? v.toISOString().slice(0, 10) : String(v))),
+          getValue: () => g.rows[r - 1][c - 1], getDisplayValue: () => String(g.rows[r - 1][c - 1]),
+          setValue: v => { g.rows[r - 1][c - 1] = v; return rng; }, setFormula: f => { g.rows[r - 1][c - 1] = f; return rng; },
+          setNumberFormat: () => rng, getA1Notation: () => letter(c) + r };
+        return rng; } }; return g; };
+    const PH = ['Item', 'Set #', 'Qty', 'Condition', 'Value of One', 'Estimated Current Value', 'Value Source', 'Value Updated'];
+    const SH = ['Set #', 'Set Name', 'Qty', 'Condition', 'Est. Sale Price', 'Value Source', 'Value Updated'];
+    const page = (nw, us, rrp, exit = '31 Dec 20') => '<dt>Number</dt><dd>1</dd>' +
+      (nw ? `<dt>Current value</dt><dd>New: <b>$${nw}</b><br>Used: <b>$${us}</b></dd>` : '') +
+      `<dt>Launch/exit</dt><dd>01 Jan 17 - ${exit}</dd>` + (rrp ? `<dt>RRP</dt><dd>$${rrp}</dd>` : '');
+    const pages = { '10294-1': page(300, 200), '76000-1': page(0, 0), '75192-1': page(800, 600), '75192-2': page(55, 40) };
+    const pageFor = url => { const k = /sets\/([^?]*)/.exec(url)[1]; return k in pages ? pages[k] : (/^3\d{4}-1$/.test(k) ? page(10, 5) : null); };
+    const mkSheets = () => ({
+      'Personal Inventory': grid([PH,
+        ['Falcon', '75192', '2', 'Sealed', '700', '=E2*C2', 'Brickset New', ago(90)],      // 2 stale, oldest dated row
+        ['DeLorean', '10300', '1', 'Used', '100', '=E3*C3', 'Brickset Used', ago(5)],      // 3 fresh
+        ['Titanic', '10294', '1', 'Sealed', '', '', '', ''],                                // 4 blank, never updated
+        ['Home Alone', '21330', '1', 'Sealed', '', '', 'Retired - no market value', ''],    // 5 blank but already flagged: left out
+        ['Falcon v2', '75192-2', '1', 'Sealed', '50', '=E6*C6', 'Brickset New', ago(40)],   // 6 stale variant
+        ['NoCond', '11111', '1', '', '', '', '', ''],                                       // 7 cannot be looked up
+        ['Bad', 'ABC', '1', 'Sealed', '', '', '', '']]),                                    // 8 cannot be looked up
+      'Sale Inventory': grid([SH,
+        ['75192', 'Falcon', '1', 'New', '900', 'Brickset New', ago(60)],                    // 2 stale, same set as Personal row 2
+        ['76000', 'Mystery', '1', 'Used', '', '', '']]),                                    // 3 blank, retired with no price
+    });
+    const run = (sheets, { store = {}, answer = 'Y', pageFn = pageFor } = {}) => {
+      const alerts = [];
+      const g = gas(undefined, { getUi: () => ({ alert: (t, m) => { alerts.push(t + '\n' + (m || '')); return answer; }, Button: { YES: 'Y', NO: 'N', CANCEL: 'C', CLOSE: 'X' }, ButtonSet: { OK: 1, YES_NO: 2 } }),
+        getActiveSpreadsheet: () => ({ getSheetByName: n => sheets[n] || null }) }, { page: pageFn, store });
+      g.refreshStaleValues();
+      return { alerts, g, store };
+    };
+
+    // pure finder
+    {
+      const s = mkSheets(), g = gas();
+      const tab = (name, sh) => ({ tab: name, head: sh.rows[0], display: sh.getRange(2, 1, sh.rows.length - 1, sh.rows[0].length).getDisplayValues(), raw: sh.getRange(2, 1, sh.rows.length - 1, sh.rows[0].length).getValues() });
+      const f = g.findStaleRows(tab('Personal Inventory', s['Personal Inventory']), new Date());
+      eq('finder: blank or older than 30 days, rows numbered like the sheet', f.rows.map(r => r.r), [2, 4, 6]);
+      eq('finder: already-flagged blanks are left out and counted', f.flagged, 1);
+      eq('finder: unusable rows are named, not looked up', f.skipped, ['Personal Inventory row 7 (11111): no condition', 'Personal Inventory row 8: "ABC" is not a valid set number']);
+    }
+
+    // normal run
+    {
+      const s = mkSheets(), store = { BS_DAY: '2026-01-01', BS_COUNT: '70' };
+      const r = run(s, { store });
+      const P = s['Personal Inventory'].rows, S = s['Sale Inventory'].rows;
+      check('confirm shows the count and the split', /5 row\(s\) need a refresh \(3 in Personal Inventory, 2 in Sale Inventory\)/.test(r.alerts[0]) && /2 with a blank value, 3 older than 30 days/.test(r.alerts[0]), r.alerts[0]);
+      eq('one call per distinct set, oldest first (never-updated rows first)', gas.pages.map(u => /sets\/([^?]*)/.exec(u)[1]), ['10294-1', '76000-1', '75192-1', '75192-2']);
+      eq('blank row filled using Update values rules (Sealed -> New value, source, date, total formula)', [P[3][4], P[3][6], P[3][7] instanceof Date, P[3][5]], [300, 'Brickset New', true, '=E4*C4']);
+      eq('stale rows are refreshed (Falcon, variant -2)', [P[1][4], P[1][6], P[5][4]], [800, 'Brickset New', 55]);
+      check('refreshed rows get a new Value Updated date', P[1][7] instanceof Date && Date.now() - P[1][7].getTime() < 60000 && Date.now() - P[5][7].getTime() < 60000);
+      eq('Sale row (New) refreshed from the same fetch as Personal', [S[1][4], S[1][5]], [800, 'Brickset New']);
+      eq('retired set with no market value: value stays blank, reason written, no date', [S[2][4], S[2][5], S[2][6]], ['', 'Retired - no market value', '']);
+      eq('rows that were fine or unusable are untouched', [P[2][4], P[4][4], P[6][4], P[7][4]], ['100', '', '', '']);
+      check('summary: updated 4, left 0, calls 4', /Updated: 4/.test(r.alerts[1]) && /Left to refresh: 0/.test(r.alerts[1]) && /Brickset calls this run: 4 \(today 74/.test(r.alerts[1]), r.alerts[1]);
+      eq('daily counter went up by the calls made', store.BS_COUNT, '74');
+    }
+    // the daily cap of 80 limits the run
+    {
+      const s = mkSheets(), store = { BS_DAY: '2026-01-01', BS_COUNT: '78' };
+      const r = run(s, { store });
+      eq('only 2 calls fit under 80', gas.pages.length, 2);
+      check('summary reports what is left', /Updated: 1/.test(r.alerts[1]) && /Left to refresh: 3 \(run it again/.test(r.alerts[1]), r.alerts[1]);
+      eq('the counter stops at 80', store.BS_COUNT, '80');
+      eq('rows not reached are untouched', [s['Personal Inventory'].rows[1][4], s['Sale Inventory'].rows[1][4]], ['700', '900']);
+    }
+    {
+      const s = mkSheets(), r = run(s, { store: { BS_DAY: '2026-01-01', BS_COUNT: '80' } });
+      check('at 80 already: no calls, says so', gas.pages.length === 0 && r.alerts.length === 1 && /Try again tomorrow/.test(r.alerts[0]), r.alerts);
+    }
+    {
+      const s = mkSheets(), r = run(s, { answer: 'N' });
+      check('declining the confirmation changes and fetches nothing', gas.pages.length === 0 && s['Personal Inventory'].rows[3][4] === '' && r.alerts.length === 1);
+    }
+    // the per-run limit of 40
+    {
+      const rows = [PH]; for (let i = 0; i < 45; i++) rows.push(['Set ' + i, String(30001 + i), '1', 'Sealed', '', '', '', '']);
+      const s = { 'Personal Inventory': grid(rows) }, store = { BS_DAY: '2026-01-01', BS_COUNT: '0' };
+      const r = run(s, { store });
+      check('45 stale sets: stops at 40 calls, 5 left', gas.pages.length === 40 && /Updated: 40/.test(r.alerts[1]) && /Left to refresh: 5/.test(r.alerts[1]), [gas.pages.length, r.alerts[1]]);
+    }
+    {
+      const s = { 'Personal Inventory': grid([PH, ['Falcon', '75192', '1', 'Sealed', '700', '', 'Brickset New', ago(3)]]) };
+      const r = run(s);
+      check('nothing stale -> says so, no calls', gas.pages.length === 0 && /Nothing to refresh/.test(r.alerts[0]), r.alerts);
+    }
+    {
+      const s = mkSheets(), r = run(s, { pageFn: () => '<html>captcha</html>' });
+      check('three blocked fetches in a row stop the run', gas.pages.length === 3 && /Fetch blocked: 3 \(stopped early/.test(r.alerts[1]) && /Updated: 0/.test(r.alerts[1]), [gas.pages.length, r.alerts[1]]);
+    }
   }
 
   // @@MORE@@

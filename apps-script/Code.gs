@@ -19,7 +19,7 @@
  *   version {}                   -> { ok, version }  (SCRIPT_VERSION; the app compares it with the version it expects)
  */
 // Bump this whenever the app/script API or behaviour changes, and bump EXPECTED_SCRIPT in app.js to match.
-const SCRIPT_VERSION = 4; // 2: exact set-number variants (75192-2 is looked up and returned as 75192-2, never as -1); 3: Check inventory data menu; 4: recount compare keeps variants
+const SCRIPT_VERSION = 4; // 2: exact set-number variants (75192-2 is looked up and returned as 75192-2, never as -1); 3: Check inventory data menu; 4: recount compare keeps variants, Refresh stale values menu
 const STAGING = 'Scan Staging';
 const CACHE = 'Lookup Cache';
 const COLS = ['Timestamp', 'Destination', 'Set #', 'Set Name', 'Theme', 'Year', 'Qty', 'Condition', 'Barcode', 'Status', 'Scan ID',
@@ -524,6 +524,7 @@ function onOpen() {
     .addItem('Update values for selected rows (Brickset)', 'updateValues')
     .addItem('Compare recount to inventory', 'compareRecount')
     .addItem('Check inventory data', 'checkInventoryData')
+    .addItem('Refresh stale values', 'refreshStaleValues')
     .addToUi();
 }
 
@@ -694,20 +695,7 @@ function updateValues() {
       if (!o.existing) sh.getRange(o.r, srcCol).setValue(d.flag); // leave the value blank, say why
       continue;
     }
-    if (t.price) {
-      sh.getRange(o.r, col(t.price)).setValue(d.price);
-    } else if (col(t.unit) && col(t.total) && col(t.qty)) {
-      sh.getRange(o.r, col(t.unit)).setValue(d.price); // Value of One
-      const u = sh.getRange(o.r, col(t.unit)).getA1Notation(), q = sh.getRange(o.r, col(t.qty)).getA1Notation();
-      sh.getRange(o.r, col(t.total)).setFormula('=' + u + '*' + q); // Est. Current Value = value x qty
-    } else {
-      const qty = Number(sh.getRange(o.r, col(t.qty)).getValue()) || 1;
-      sh.getRange(o.r, valueCols[0]).setValue(d.price * qty);
-    }
-    sh.getRange(o.r, srcCol).setValue(d.source);
-    const dc = sh.getRange(o.r, updCol);
-    dc.setNumberFormat('yyyy-mm-dd');
-    dc.setValue(new Date());
+    writeValue(sh, t, col, valueCols, srcCol, updCol, o, d);
     updated.push(label + ': $' + d.price + ' - ' + d.source);
   }
   if (stoppedAt >= 0) {
@@ -723,6 +711,142 @@ function updateValues() {
   const detail = [].concat(updated, noPrice, notFound, blocked, skipped);
   ui.alert('Value update finished', lines.join('\n') + '\n\n' + detail.slice(0, 25).join('\n') +
     (detail.length > 25 ? '\n...and ' + (detail.length - 25) + ' more' : ''), ui.ButtonSet.OK);
+}
+
+// Write one decided value into a row (shared by "Update values" and "Refresh stale values").
+// col(name) -> 1-based column or 0; d = { price, source } from decideValue.
+function writeValue(sh, t, col, valueCols, srcCol, updCol, o, d) {
+  if (t.price) {
+    sh.getRange(o.r, col(t.price)).setValue(d.price);
+  } else if (col(t.unit) && col(t.total) && col(t.qty)) {
+    sh.getRange(o.r, col(t.unit)).setValue(d.price); // Value of One
+    const u = sh.getRange(o.r, col(t.unit)).getA1Notation(), q = sh.getRange(o.r, col(t.qty)).getA1Notation();
+    sh.getRange(o.r, col(t.total)).setFormula('=' + u + '*' + q); // Est. Current Value = value x qty
+  } else {
+    const qty = Number(sh.getRange(o.r, col(t.qty)).getValue()) || 1;
+    sh.getRange(o.r, valueCols[0]).setValue(d.price * qty);
+  }
+  sh.getRange(o.r, srcCol).setValue(d.source);
+  const dc = sh.getRange(o.r, updCol);
+  dc.setNumberFormat('yyyy-mm-dd');
+  dc.setValue(new Date());
+}
+
+// ---------- menu: Refresh stale values (Personal + Sale Inventory) ----------
+// Finds rows whose value is blank or whose Value Updated is more than STALE_DAYS old, and refreshes them oldest first with
+// the same rules as "Update values" (decideValue/writeValue: Value Source + Value Updated, no retail price for retired sets).
+// Each distinct set costs one Brickset call; a run stops at REFRESH_RUN_CALLS calls and never goes past REFRESH_DAILY_CAP for the
+// day (the same daily counter the app shows as N/100), so some rows can be left for the next run.
+const REFRESH_RUN_CALLS = 40, REFRESH_DAILY_CAP = 80;
+const GOOD_SOURCES = ['brickset new', 'brickset used', 'retail fallback'];
+
+// Pure (no Sheets calls). tab: { tab, head, display, raw } with data rows below the header (data row i is sheet row i + 2).
+// -> { rows: [{ tab, r, setNum, cond, existing, ts, blank }] oldest first, skipped: [text], flagged, noDate, notes }
+function findStaleRows(tab, now) {
+  const t = VALUE_TABS[tab.tab], res = { rows: [], skipped: [], flagged: 0, noDate: 0, notes: [] };
+  const ix = h => tab.head.indexOf(h);
+  const iSet = ix(t.set), iCond = ix(t.cond), iVal = ix(t.price || t.unit), iUpd = ix(UPD_COL), iSrc = ix(SRC_COL), iQty = ix('Qty');
+  if (iSet < 0 || iCond < 0 || iVal < 0) { res.notes.push('"' + tab.tab + '": expected columns not found, skipped.'); return res; }
+  tab.display.forEach((row, i) => {
+    const r = i + 2, set = String(row[iSet]).trim(), cond = String(row[iCond]).trim(), val = String(row[iVal]).trim();
+    if (!(set || cond || val || (iQty >= 0 && String(row[iQty]).trim()))) return; // empty / pre-formatted row
+    let d = null;
+    if (iUpd >= 0) {
+      const raw = tab.raw[i][iUpd];
+      if (raw && typeof raw.getTime === 'function') d = raw;
+      else if (String(raw).trim()) { const p = new Date(String(raw).trim()); if (!isNaN(p.getTime())) d = p; }
+    }
+    const blank = !val;
+    const old = !!d && (now.getTime() - d.getTime()) / 86400000 > STALE_DAYS;
+    if (!blank && !d) res.noDate++;
+    if (!blank && !old) return;
+    if (blank && iSrc >= 0) { // blank because Brickset had no price last time ("Retired - no market value" ...): not worth another call
+      const src = String(row[iSrc]).trim();
+      if (src && GOOD_SOURCES.indexOf(src.toLowerCase()) < 0) { res.flagged++; return; }
+    }
+    const key = setKey(set);
+    if (!set) { res.skipped.push(tab.tab + ' row ' + r + ': no set number'); return; }
+    if (!key) { res.skipped.push(tab.tab + ' row ' + r + ': "' + set + '" is not a valid set number'); return; }
+    if (!cond) { res.skipped.push(tab.tab + ' row ' + r + ' (' + set + '): no condition'); return; }
+    res.rows.push({ tab: tab.tab, r: r, setNum: key, cond: cond, existing: val, ts: d ? d.getTime() : 0, blank: blank });
+  });
+  return res;
+}
+
+function refreshStaleValues() {
+  const ui = SpreadsheetApp.getUi();
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const now = new Date();
+  const ctx = {}, all = [], skipped = [], notes = [];
+  let flagged = 0, noDate = 0;
+  Object.keys(VALUE_TABS).forEach(name => {
+    const sh = ss.getSheetByName(name);
+    if (!sh || sh.getLastColumn() < 1) { notes.push('Tab "' + name + '" not found: skipped.'); return; }
+    const head = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0].map(h => String(h).trim());
+    let display = [], raw = [];
+    if (sh.getLastRow() > 1) { const rng = sh.getRange(2, 1, sh.getLastRow() - 1, sh.getLastColumn()); display = rng.getDisplayValues(); raw = rng.getValues(); }
+    const f = findStaleRows({ tab: name, head: head, display: display, raw: raw }, now);
+    ctx[name] = { sh: sh, t: VALUE_TABS[name], head: head, srcCol: 0, updCol: 0 };
+    f.rows.forEach(o => all.push(o)); f.skipped.forEach(s => skipped.push(s)); f.notes.forEach(n => notes.push(n));
+    flagged += f.flagged; noDate += f.noDate;
+  });
+  all.sort((a, b) => a.ts - b.ts || (a.tab === b.tab ? a.r - b.r : (a.tab < b.tab ? -1 : 1))); // oldest first; never-updated rows first
+
+  const used = bsCountToday();
+  const budget = Math.min(REFRESH_RUN_CALLS, REFRESH_DAILY_CAP - used);
+  const extra = (skipped.length ? '\n\nSkipping ' + skipped.length + ' row(s) that cannot be looked up:\n' + skipped.slice(0, 6).join('\n') + (skipped.length > 6 ? '\n...and ' + (skipped.length - 6) + ' more' : '') : '') +
+    (flagged ? '\n\nNot included: ' + flagged + ' blank row(s) Brickset already had no price for (see Value Source); use "Update values" to retry those.' : '') +
+    (notes.length ? '\n\n' + notes.join('\n') : '');
+  if (!all.length) { ui.alert('Refresh stale values', 'Nothing to refresh: no row has a blank value or a Value Updated date older than ' + STALE_DAYS + ' days.' + extra, ui.ButtonSet.OK); return; }
+  if (budget <= 0) { ui.alert('Refresh stale values', all.length + ' row(s) need a refresh, but today\'s Brickset count is ' + used + ' (this run stops at ' + REFRESH_DAILY_CAP + ' of the 100 a day). Try again tomorrow (UTC).' + extra, ui.ButtonSet.OK); return; }
+
+  const byTab = {}; all.forEach(o => { byTab[o.tab] = (byTab[o.tab] || 0) + 1; });
+  const blanks = all.filter(o => o.blank).length, sets = {}; all.forEach(o => { sets[o.setNum] = true; });
+  const ans = ui.alert('Refresh stale values', all.length + ' row(s) need a refresh (' + Object.keys(byTab).map(k => byTab[k] + ' in ' + k).join(', ') + '): ' +
+    blanks + ' with a blank value, ' + (all.length - blanks) + ' older than ' + STALE_DAYS + ' days.\n\n' +
+    'Oldest first, same rules as "Update values". One Brickset call per distinct set (' + Object.keys(sets).length + ' here); this run stops at ' + budget +
+    ' (limit ' + REFRESH_RUN_CALLS + ' per run; today\'s count is ' + used + ', daily cap ' + REFRESH_DAILY_CAP + '). Rows not reached stay for the next run.' + extra + '\n\nRefresh now?', ui.ButtonSet.YES_NO);
+  if (ans !== ui.Button.YES) return;
+
+  const pages = {}, updated = [], noPrice = [], blocked = [];
+  let calls = 0, blockedStreak = 0, stopped = false, handled = 0;
+  for (let k = 0; k < all.length && !stopped; k++) {
+    const o = all[k], c = ctx[o.tab], label = o.tab + ' row ' + o.r + ' (' + o.setNum + ', ' + o.cond + ')';
+    if (!(o.setNum in pages)) {
+      if (calls >= budget) continue; // out of calls: later rows of an already-fetched set can still be done
+      bsCountBump(); calls++;
+      pages[o.setNum] = bricksetPage(o.setNum);
+      Utilities.sleep(500); // be gentle with Brickset
+      blockedStreak = pages[o.setNum].status === 'blocked' ? blockedStreak + 1 : 0;
+      if (blockedStreak >= MAX_BLOCKED_IN_A_ROW) stopped = true;
+    }
+    const pg = pages[o.setNum];
+    if (pg.status === 'blocked') { blocked.push(label + ': ' + pg.detail); continue; }
+    const col = name => c.head.indexOf(name) + 1;
+    const valueCols = (c.t.price ? [col(c.t.price)] : [col(c.t.unit), col(c.t.total)]).filter(x => x > 0);
+    if (!c.srcCol) { c.srcCol = ensureCol(c.sh, SRC_COL); c.updCol = ensureCol(c.sh, UPD_COL); }
+    if (pg.status === 'notfound') {
+      handled++; noPrice.push(label + ': set not found on Brickset');
+      if (o.blank) c.sh.getRange(o.r, c.srcCol).setValue('Set not found on Brickset');
+      continue;
+    }
+    const d = decideValue(pg.page, o.cond);
+    handled++;
+    if (d.flag) {
+      noPrice.push(label + ': ' + d.flag + (o.blank ? '' : ' (old value kept)'));
+      if (o.blank) c.sh.getRange(o.r, c.srcCol).setValue(d.flag); // leave the value blank, say why
+      continue;
+    }
+    writeValue(c.sh, c.t, col, valueCols, c.srcCol, c.updCol, o, d);
+    updated.push(label + ': $' + d.price + ' - ' + d.source);
+  }
+
+  const left = all.length - updated.length - noPrice.length;
+  const detail = [].concat(updated, noPrice, blocked);
+  ui.alert('Refresh finished', 'Updated: ' + updated.length + '\nLeft to refresh: ' + left + (left ? ' (run it again to continue)' : '') +
+    '\nNo price / not found: ' + noPrice.length + '\nFetch blocked: ' + blocked.length + (stopped ? ' (stopped early after ' + MAX_BLOCKED_IN_A_ROW + ' blocked requests in a row)' : '') +
+    '\nBrickset calls this run: ' + calls + ' (today ' + bsCountToday() + ' of the 100 a day)' +
+    (detail.length ? '\n\n' + detail.slice(0, 20).join('\n') + (detail.length > 20 ? '\n...and ' + (detail.length - 20) + ' more' : '') : ''), ui.ButtonSet.OK);
 }
 
 function listFor(sh, row, col) { // allowed dropdown values for a column, read from an existing row
