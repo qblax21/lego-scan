@@ -45,6 +45,13 @@ Brickset allows about 100 lookups per day per key; cached barcodes cost nothing.
 The app checks the script's version on launch and before each sync. If the deployed script is older than the app expects,
 a banner says so ("Sheet script is out of date ... New version."). The Debug readout shows the app and script versions.
 
+### Camera buttons, repeat block, stale values
+Under the camera: **Light** and **1x / 1.5x / 2x** zoom, shown only if the phone's camera supports them (the zoom choice is remembered).
+The same barcode read again within 3 seconds is ignored (**Already scanned**); tap **Next box** to count the same barcode again.
+Accepted scans beep, vibrate where possible and flash green; the footer **Sound** button turns the beep off.
+**LEGO Scan -> Refresh stale values** (sheet menu) re-prices Personal/Sale rows whose value is blank or over 30 days old, oldest first,
+after asking you to confirm. A run stops at 40 Brickset calls and never goes past 80 on the day's counter; run it again for the rest.
+
 ### Scan test and data check
 **Debug -> Scan test** logs decode attempts and time to first read per box (tap **Next box** before each box); **Copy results**
 copies a summary. Reads are only logged while it is on. The 5-minute routine is in `TEST_PLAN.md`.
