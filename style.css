@@ -36,6 +36,11 @@ video{width:100%;height:100%;object-fit:cover}
 #tstOut{font:12px/1.4 ui-monospace,Menlo,monospace;background:#000;color:#8f8;border-radius:8px;padding:8px 10px;margin:0;white-space:pre-wrap}
 .flash{position:absolute;inset:0;background:var(--ok);opacity:0;pointer-events:none;transition:opacity .4s}
 .flash.on{opacity:.55;transition:none}
+.camctl{position:absolute;left:8px;right:8px;bottom:8px;display:flex;justify-content:space-between;align-items:center;gap:8px;z-index:2}
+.camctl[hidden],.camctl [hidden]{display:none}
+.camctl button{width:auto;padding:6px 12px;font-size:14px;border-radius:999px;background:rgba(0,0,0,.55);color:#fff;border:1px solid rgba(255,255,255,.55)}
+.camctl button.on{background:var(--ok);border-color:var(--ok)}
+.zoombtns{display:flex;gap:6px;margin-left:auto}
 .start{position:absolute;inset:0;width:100%;height:100%;border-radius:0;background:rgba(0,0,0,.6);font-size:20px}
 .msg{text-align:center;min-height:2.8em;margin:10px 0}
 .manual{display:flex;gap:8px}

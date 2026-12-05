@@ -6,7 +6,7 @@ const $ = id => document.getElementById(id);
 const LS = { scans: 'legoscan.scans', dest: 'legoscan.dest', cache: 'legoscan.lookupCache',
   cfg: 'legoscan.cfg', removals: 'legoscan.removals', cond: 'legoscan.cond', kept: 'legoscan.kept',
   binds: 'legoscan.pendingBinds', bs: 'legoscan.bsUsed', mode: 'legoscan.mode', recount: 'legoscan.recount',
-  rreset: 'legoscan.recountReset', syncErr: 'legoscan.syncErr', retry: 'legoscan.setRetry' };
+  rreset: 'legoscan.recountReset', syncErr: 'legoscan.syncErr', retry: 'legoscan.setRetry', zoom: 'legoscan.zoom' };
 const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
 const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
 
@@ -523,20 +523,20 @@ async function scanOnce(source = video, sw = video.videoWidth, sh = video.videoH
 const ST = { on: false, attempts: [], boxes: [], cur: null, startedAt: 0, dups: 0, invalid: 0 };
 function stLog(path, pass, ms, ok) {
   if (!ST.on) return;
-  ST.attempts.push({ t: Date.now(), path, pass, ms, ok });
+  ST.attempts.push({ t: Date.now(), path, pass, ms, ok, cam: camKey() });
   if (ST.attempts.length > 20000) ST.attempts.shift();
 }
 function stNext() { // arm the timer for the next box, then bring the box into the frame
   if (!ST.on) return;
-  ST.cur = { t0: Date.now(), ttfr: null, code: '', dups: 0 };
+  ST.cur = { t0: Date.now(), ttfr: null, code: '', dups: 0, cam: camKey() };
   ST.boxes.push(ST.cur); lastCode = '';
 }
 function stRead(raw, now) {
   if (!validBarcode(raw)) { ST.invalid++; return; }
   const b = ST.cur;
-  if (b && b.ttfr === null && b.t0) { b.ttfr = now - b.t0; b.code = raw; b.readAt = now; beep(); return; } // first read of an armed box
-  if (b && b.code === raw) { b.dups++; ST.dups++; return; }                                           // same box read again
-  ST.cur = { t0: 0, ttfr: null, code: raw, dups: 0, readAt: now }; ST.boxes.push(ST.cur); beep();      // read without arming: counted, not timed
+  if (b && b.ttfr === null && b.t0) { b.ttfr = now - b.t0; b.code = raw; b.readAt = now; b.cam = camKey(); beep(); return; } // first read of an armed box
+  if (b && b.code === raw) { b.dups++; ST.dups++; return; }                                                          // same box read again
+  ST.cur = { t0: 0, ttfr: null, code: raw, dups: 0, readAt: now, cam: camKey() }; ST.boxes.push(ST.cur); beep();     // read without arming: counted, not timed
 }
 function stReset() { Object.assign(ST, { attempts: [], boxes: [], cur: null, startedAt: Date.now(), dups: 0, invalid: 0 }); }
 const median = a => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
@@ -559,12 +559,23 @@ function stSummary() {
   const groups = {};
   A.forEach(a => { const k = a.path + '/' + a.pass; (groups[k] = groups[k] || []).push(a); });
   Object.entries(groups).forEach(([k, g]) => lines.push(`  ${k}: ${g.length} tries, ${g.filter(a => a.ok).length} ok, median ${fmt(median(g.map(a => a.ms)), 1)} ms`));
+  // by camera setting (zoom and flashlight), so runs with different settings can be compared
+  const cams = {};
+  A.forEach(a => { (cams[a.cam || '?'] = cams[a.cam || '?'] || { a: [], b: [] }).a.push(a); });
+  ST.boxes.forEach(b => { (cams[b.cam || '?'] = cams[b.cam || '?'] || { a: [], b: [] }).b.push(b); });
+  if (Object.keys(cams).length) lines.push('By camera setting:');
+  Object.entries(cams).forEach(([k, g]) => {
+    const tm = g.b.filter(b => b.t0), t = median(tm.filter(b => b.ttfr !== null).map(b => b.ttfr));
+    lines.push(`  ${k}: ${g.a.length} tries, ${g.a.filter(x => x.ok).length} ok, median ${fmt(median(g.a.map(x => x.ms)), 1)} ms; ` +
+      `boxes read ${tm.filter(b => b.ttfr !== null).length}/${tm.length} timed, within 2 s ${tm.filter(b => b.ttfr !== null && b.ttfr <= 2000).length}, median first read ${t === null ? '-' : fmt(t / 1000, 2) + ' s'}`);
+  });
   return lines.join('\n');
 }
 function stReport() {
   const lines = [`LEGO Scan test ${new Date().toISOString()}`, `app v${APP_VERSION}, ${scriptLabel()}, detector ${detector ? 'native' : 'zxing'}`,
+    `camera now: ${camKey()}; light ${CAM.torchOk ? 'supported' : 'not supported'}; zoom ${CAM.zooms.length > 1 ? CAM.zooms.join('/') + 'x supported' : 'not supported'}`,
     navigator.userAgent, stSummary(), 'Per box (time from "Next box" to first read):'];
-  ST.boxes.forEach((b, i) => lines.push(`  ${i + 1}. ${b.t0 ? (b.ttfr === null ? 'NOT READ' : (b.ttfr / 1000).toFixed(2) + ' s') : 'read, not timed'}${b.code ? ' ' + b.code : ''}${b.dups ? ' dup reads ' + b.dups : ''}`));
+  ST.boxes.forEach((b, i) => lines.push(`  ${i + 1}. ${b.t0 ? (b.ttfr === null ? 'NOT READ' : (b.ttfr / 1000).toFixed(2) + ' s') : 'read, not timed'} [${b.cam || '?'}]${b.code ? ' ' + b.code : ''}${b.dups ? ' dup reads ' + b.dups : ''}`));
   return lines.join('\n');
 }
 function renderTst() {
@@ -620,20 +631,62 @@ function renderDebug() {
 $('dbgBtn').onclick = () => { debugOn = !debugOn; if (!debugOn) ST.on = false; save('legoscan.debug', debugOn); renderDebug(); renderTst(); };
 setInterval(() => { renderDebug(); if (ST.on) renderTst(); }, 500);
 
+// ---------- camera controls: flashlight and zoom (a button is shown only if the camera track reports it can do it) ----------
+// Zoom lets you hold the box farther back, where the lens can focus. The zoom choice is remembered; the light always starts off.
+const ZOOMS = [1, 1.5, 2];
+const CAM = { track: null, torchOk: false, torch: false, zooms: [], zoom: 1, focus: false };
+const camKey = () => `${CAM.zoom}x ${CAM.torch ? 'light on' : 'light off'}`; // how the scan test labels the camera setting
+function applyCam(c) { // apply one constraint; resolves true if the camera accepted it (iOS may refuse any of them)
+  if (!CAM.track || !CAM.track.applyConstraints) return Promise.resolve(false);
+  return CAM.track.applyConstraints({ advanced: [c] }).then(() => true, () => false);
+}
+async function setupCamControls(track) {
+  Object.assign(CAM, { track, torchOk: false, torch: false, zooms: [], zoom: 1, focus: false });
+  const caps = track && track.getCapabilities ? track.getCapabilities() : {};
+  CAM.torchOk = !!caps.torch;
+  CAM.focus = !!(caps.focusMode && caps.focusMode.includes('continuous'));
+  if (caps.zoom) CAM.zooms = ZOOMS.filter(v => v >= caps.zoom.min - 1e-6 && v <= caps.zoom.max + 1e-6);
+  if (CAM.focus) CAM.focus = await applyCam({ focusMode: 'continuous' });
+  if (CAM.zooms.length) {
+    const want = load(LS.zoom, 2);
+    const z = CAM.zooms.includes(want) ? want : (CAM.zooms.filter(v => v <= want).pop() || CAM.zooms[0]);
+    if (await applyCam({ zoom: z })) CAM.zoom = z; else CAM.zooms = [];
+  }
+  renderCamCtl();
+}
+function renderCamCtl() {
+  const many = CAM.zooms.length > 1;
+  $('camCtl').hidden = !(CAM.torchOk || many);
+  $('torchBtn').hidden = !CAM.torchOk;
+  $('torchBtn').textContent = CAM.torch ? 'Light on' : 'Light off';
+  $('torchBtn').classList.toggle('on', CAM.torch);
+  const zb = $('zoomBtns'); zb.hidden = !many; zb.textContent = '';
+  if (many) CAM.zooms.forEach(v => {
+    const b = document.createElement('button'); b.type = 'button'; b.textContent = v + 'x'; b.classList.toggle('on', v === CAM.zoom);
+    b.onclick = async () => {
+      if (v === CAM.zoom) return;
+      if (await applyCam({ zoom: v })) { CAM.zoom = v; save(LS.zoom, v); } else say('This camera would not change zoom');
+      renderCamCtl();
+    };
+    zb.append(b);
+  });
+}
+$('torchBtn').onclick = async () => {
+  const want = !CAM.torch;
+  if (await applyCam({ torch: want })) CAM.torch = want; else { CAM.torchOk = false; CAM.torch = false; say('This camera would not turn the light on'); }
+  renderCamCtl();
+};
+document.addEventListener('visibilitychange', () => { // the camera can drop the light while the app is in the background
+  if (!document.hidden && CAM.track && CAM.torch) applyCam({ torch: true });
+});
+
 async function startCamera() {
   $('startBtn').hidden = true;
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
       video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
     video.srcObject = stream; await video.play();
-    // Best-effort focus help; iOS Safari may ignore any of these.
-    const track = stream.getVideoTracks()[0];
-    const caps = track.getCapabilities ? track.getCapabilities() : {};
-    const adv = {};
-    if (caps.focusMode && caps.focusMode.includes('continuous')) adv.focusMode = 'continuous';
-    // Zoom lets you hold the phone farther back, where the lens can focus.
-    if (caps.zoom) adv.zoom = Math.min(caps.zoom.max, Math.max(caps.zoom.min, 2));
-    if (Object.keys(adv).length) track.applyConstraints({ advanced: [adv] }).catch(() => {});
+    setupCamControls(stream.getVideoTracks()[0]); // focus, zoom and flashlight, as far as this camera supports them
   } catch (e) {
     $('startBtn').hidden = false;
     say(location.protocol === 'http:' && location.hostname !== 'localhost'
